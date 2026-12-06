@@ -7,7 +7,9 @@
 - **Счётчик:** кнопки `−1`, `+1`, `+10`, «Сбросить». Значение хранится в Rust: каждая кнопка вызывает Rust-функцию, та меняет счётчик и возвращает новое значение, а Flutter его показывает.
 - **Секундомер:** «Старт», «Пауза», «Сбросить». Время считает Rust, а Flutter 10 раз в секунду спрашивает у Rust, сколько прошло, и показывает `мм:сс.д`.
 
-Проверено на Flutter 3.50.2 (macOS): `flutter test` (4 теста) и `cargo test` (2 теста) проходят, `flutter build macos` собирает приложение вместе с Rust.
+Платформы: Android, iOS, macOS, Windows, Linux. Web не поддерживается (см. [Web](#web)).
+
+Проверено на Flutter 3.50.2 на Mac: `flutter test` (4 теста) и `cargo test` (2 теста) проходят; `flutter build macos`, `flutter build ios --simulator` и `flutter build ios --no-codesign` собирают приложение вместе с Rust. Android, Windows и Linux написаны, но здесь не собирались (см. [Что проверено](#что-проверено)).
 
 ## Как запустить
 
@@ -17,21 +19,35 @@
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-**macOS:**
+Потом для каждой платформы один раз поставить её Rust-платформы и запустить как обычно:
+
+| Платформа | Rust-платформы | Где собирать | Ещё нужно |
+| --- | --- | --- | --- |
+| macOS | `aarch64-apple-darwin` (или `x86_64-apple-darwin` на Intel) | Mac | Xcode |
+| iOS | `aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios` | Mac | Xcode |
+| Android | `aarch64-linux-android armv7-linux-androideabi x86_64-linux-android` | любой компьютер | Android NDK (Android Studio → SDK Manager → SDK Tools → NDK) |
+| Windows | `x86_64-pc-windows-msvc` (+ `aarch64-pc-windows-msvc` для ARM) | Windows | Visual Studio с «Desktop development with C++» (Flutter и так его требует) |
+| Linux | `x86_64-unknown-linux-gnu` (+ `aarch64-unknown-linux-gnu` для ARM) | Linux | `clang` / `gcc` (Flutter и так их требует) |
+
+Rust-платформа ставится командой `rustup target add`, например для iOS:
+
+```bash
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+```
+
+Для iOS-симулятора нужны **обе** `aarch64-apple-ios-sim` и `x86_64-apple-ios`: Flutter собирает приложение для симулятора сразу под две архитектуры. Без `x86_64-apple-ios` сборка падает с `can't find crate for std`.
+
+Запуск:
 
 ```bash
 flutter run -d macos
 ```
 
-**Android** — дополнительно поставить Rust-платформы Android и Android NDK (в Android Studio: SDK Manager → SDK Tools → NDK):
-
 ```bash
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+flutter run -d <id телефона, эмулятора или симулятора>
 ```
 
-```bash
-flutter run -d <id телефона или эмулятора>
-```
+Приложение под Windows собирается только на Windows, под Linux только на Linux, под iOS и macOS только на Mac. Это правило самого Flutter, Rust тут ничего не меняет.
 
 Больше ничего делать не нужно: Rust компилируется сам при `flutter run`.
 
@@ -55,6 +71,7 @@ flutter run -d <id телефона или эмулятора>
 rust_counter/
 ├── rust/                     ← одна Rust-библиотека (libnative)
 │   ├── Cargo.toml            # настройки Rust-проекта
+│   ├── build.rs              # настройки линкера для Android и Apple
 │   └── src/
 │       ├── lib.rs            # подключает модули
 │       ├── counter.rs        # счётчик
@@ -87,7 +104,23 @@ name = "native"
 crate-type = ["cdylib"]
 ```
 
-`cdylib` говорит Rust собрать **динамическую библиотеку** с C-функциями: `libnative.so` для Android, `libnative.dylib` для macOS. Имя `native` берётся из `name = "native"`.
+`cdylib` говорит Rust собрать **динамическую библиотеку** с C-функциями. Имя `native` берётся из `name = "native"`:
+
+| Платформа | Файл | В приложении |
+| --- | --- | --- |
+| Android | `libnative.so` | APK, `lib/<архитектура>/libnative.so` |
+| iOS, macOS | `libnative.dylib` | `Frameworks/native.framework` |
+| Windows | `native.dll` | рядом с `.exe` |
+| Linux | `libnative.so` | `lib/` рядом с программой |
+
+### `rust/build.rs`
+
+Cargo запускает его перед сборкой библиотеки. Он добавляет настройки линкера, которые нужны только некоторым платформам:
+
+- **Android:** `-z max-page-size=16384`. Android 15+ на части устройств использует страницы памяти по 16 КБ, и Google Play требует, чтобы `.so` это поддерживала.
+- **iOS и macOS:** `-headerpad_max_install_names` и `-install_name @rpath/libnative.dylib`. Flutter упаковывает библиотеку в `native.framework` и меняет её внутреннее имя; для этого в заголовке файла нужно свободное место.
+
+Для Windows и Linux ничего не нужно.
 
 ### `rust/src/lib.rs`
 
@@ -148,12 +181,15 @@ pub extern "C" fn timer_is_running() -> bool { ... }
 
 Flutter сам запускает его при `flutter run`, `flutter build` и `flutter test`, до сборки Dart-кода. Hook делает три вещи:
 
-1. **Узнаёт платформу сборки** из `input.config.code`: Android arm64, Android x64 (эмулятор), macOS arm64 и т. д. Функция `_rustTarget` переводит её в имя платформы Rust, например `aarch64-linux-android`.
+1. **Узнаёт платформу сборки** из `input.config.code`: Android arm64, iOS-симулятор, Windows x64 и т. д. Функция `_rustTarget` переводит её в имя платформы Rust, например `aarch64-linux-android`. У iOS одной архитектуры мало: arm64 бывает и у iPhone, и у симулятора, поэтому hook смотрит ещё на `code.iOS.targetSdk`.
 2. **Компилирует Rust:**
    ```
    cargo build --release --target aarch64-linux-android --target-dir .dart_tool/.../cargo/
    ```
-   Для Android cargo нужен линкер из NDK. Flutter передаёт путь к clang из NDK (`code.cCompiler`), а `_cargoEnvironment` говорит cargo его использовать через переменную `CARGO_TARGET_..._LINKER`. Для macOS это не нужно.
+   `_cargoEnvironment` добавляет переменные окружения, которые зависят от платформы:
+   - **Android:** линкер из NDK. Flutter передаёт путь к clang из NDK (`code.cCompiler`), а hook говорит cargo его использовать через `CARGO_TARGET_..._LINKER`;
+   - **iOS / macOS:** минимальная версия системы (`IPHONEOS_DEPLOYMENT_TARGET` / `MACOSX_DEPLOYMENT_TARGET`), такая же, как у Flutter-приложения;
+   - **Windows / Linux:** ничего, cargo сам находит компилятор системы.
 3. **Сообщает Flutter результат:**
    ```dart
    CodeAsset(
@@ -163,9 +199,9 @@ Flutter сам запускает его при `flutter run`, `flutter build` �
      file: ...libnative.so,
    )
    ```
-   Flutter кладёт этот файл внутрь приложения (на Android в APK, `lib/arm64-v8a/libnative.so`, на macOS в `Contents/Frameworks/native.framework`) и запоминает: id → файл.
+   Flutter кладёт этот файл внутрь приложения (см. таблицу в разделе `rust/Cargo.toml`) и запоминает: id → файл.
 
-В конце hook перечисляет файлы, от которых зависит (`Cargo.toml` и все `.rs` в `src/`). Если вы поменяли Rust-код, Flutter при следующем `flutter run` запустит hook снова. Если ничего не меняли, возьмёт готовую библиотеку из кэша. Новые модули (`.rs`) подхватываются сами.
+В конце hook перечисляет файлы, от которых зависит (`Cargo.toml`, `build.rs` и все `.rs` в `src/`). Если вы поменяли Rust-код, Flutter при следующем `flutter run` запустит hook снова. Если ничего не меняли, возьмёт готовую библиотеку из кэша. Новые модули (`.rs`) подхватываются сами.
 
 Всегда собирается профиль `--release`, даже при debug-запуске приложения: Rust в debug-профиле работает в разы медленнее.
 
@@ -310,10 +346,33 @@ Rust-функция остаётся той же, синхронной. `Future`
 | Hook падает, cargo не найден | Rust не установлен или не в `PATH` | установить Rust (`rustup`), перезапустить терминал и IDE |
 | Ошибка cargo про отсутствующий target (`aarch64-linux-android` и т. п.) | не установлена Rust-платформа | `rustup target add <платформа>` |
 | `Flutter не передал компилятор из Android NDK` или ошибки линковки на Android | нет Android NDK | установить NDK в Android Studio |
-| `rust_counter собирает Rust только для Android и macOS` | запуск на iOS, Windows, Linux или web | этот пример их не поддерживает; нужно добавить платформу в `_rustTarget` |
+| `can't find crate for std`, «target may not be installed» | не установлена Rust-платформа (для iOS-симулятора часто забывают `x86_64-apple-ios`) | `rustup target add <платформа из сообщения>` |
+| `rust_counter не умеет собирать Rust для ...` | редкая платформа (например, Linux riscv64) | добавить строку в `_rustTarget` |
+| Ошибка Xcode `could not compile native` | ошибка cargo внутри hook | полный текст лежит в `.dart_tool/hooks_runner/rust_counter/<хеш>/stderr.txt` |
 | Ошибка при вызове функции: Dart не нашёл символ | имя в `symbol:` не совпадает с Rust, нет `#[no_mangle]` или модуль не подключён в `lib.rs` | сверить имена и `pub mod`, перезапустить `flutter run` |
 | Ошибка при вызове: Dart не нашёл asset | id в `@DefaultAsset` не совпадает с `package:<пакет>/<name из hook>` | сверить id |
 | Поменял Rust, а ничего не изменилось | был hot reload | остановить приложение и снова `flutter run` |
+
+## Web
+
+В браузере нет `dart:ffi` и `@Native`, поэтому этот пример под web не собирается. Чтобы добавить web, нужно:
+
+1. Собрать Rust в WebAssembly: `cargo build --release --target wasm32-unknown-unknown` → `native.wasm`, и положить файл в `web/` (hooks пока не умеют добавлять файлы в web-сборку).
+2. Написать вторую реализацию `counter_ffi.dart` / `timer_ffi.dart`, которая загружает `native.wasm` через `dart:js_interop` и вызывает его функции.
+3. Выбирать реализацию условным импортом: `export 'counter_native.dart' if (dart.library.js_interop) 'counter_web.dart';`.
+4. Перед первым вызовом ждать загрузку wasm: `await init()`.
+
+## Что проверено
+
+| Что | Результат |
+| --- | --- |
+| `cargo test` | 2 теста прошли |
+| `flutter test` | 4 теста прошли (Rust собирается hook-ом под macOS) |
+| `flutter build macos --debug` | собрано, `native.framework` в приложении |
+| `flutter build ios --simulator --debug` | собрано, `native.framework` для x86_64 и arm64 |
+| `flutter build ios --debug --no-codesign` | собрано, `native.framework` для arm64 (iPhone) |
+| Android | не собиралось: на этом Mac не установлены Rust-платформы Android |
+| Windows, Linux | не собиралось: нужна машина с этой ОС |
 
 ## Что дальше
 

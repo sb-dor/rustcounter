@@ -2,7 +2,8 @@
 // `flutter build` и `flutter test`, ещё до сборки Dart-кода.
 //
 // Что он делает:
-// 1. узнаёт, под какую платформу идёт сборка (Android arm64, macOS ...);
+// 1. узнаёт, под какую платформу идёт сборка (Android arm64, iOS-симулятор,
+//    Windows x64 ...);
 // 2. запускает `cargo build` для папки rust/ под эту платформу;
 // 3. сообщает Flutter, где лежит готовая библиотека и под каким id её искать.
 
@@ -17,7 +18,7 @@ void main(List<String> args) async {
     if (!input.config.buildCodeAssets) return;
 
     final code = input.config.code;
-    final rustTarget = _rustTarget(code.targetOS, code.targetArchitecture);
+    final rustTarget = _rustTarget(code);
     final crateDir = input.packageRoot.resolve('rust/');
     // Папка для файлов cargo внутри .dart_tool/, переживает перезапуски.
     final cargoTargetDir = input.outputDirectoryShared.resolve('cargo/');
@@ -39,8 +40,8 @@ void main(List<String> args) async {
       throw Exception('cargo build failed for $rustTarget:\n${result.stderr}');
     }
 
-    // libnative.so на Android, libnative.dylib на macOS
-    // (имя из `name = "native"` в rust/Cargo.toml).
+    // libnative.so (Android, Linux), libnative.dylib (macOS, iOS),
+    // native.dll (Windows); имя из `name = "native"` в rust/Cargo.toml.
     final fileName = code.targetOS.dylibFileName('native');
     output.assets.code.add(
       CodeAsset(
@@ -59,6 +60,7 @@ void main(List<String> args) async {
     // Если поменялся любой из этих файлов, Flutter запустит hook снова.
     output.dependencies.addAll([
       crateDir.resolve('Cargo.toml'),
+      crateDir.resolve('build.rs'),
       for (final file in Directory.fromUri(
         crateDir.resolve('src/'),
       ).listSync(recursive: true).whereType<File>())
@@ -67,22 +69,52 @@ void main(List<String> args) async {
   });
 }
 
-/// Платформа Flutter → имя платформы в Rust.
-String _rustTarget(OS os, Architecture arch) => switch ((os, arch)) {
+/// Платформа Flutter → имя платформы в Rust (`rustup target list`).
+String _rustTarget(CodeConfig code) => switch ((
+  code.targetOS,
+  code.targetArchitecture,
+)) {
   (OS.android, Architecture.arm64) => 'aarch64-linux-android',
   (OS.android, Architecture.arm) => 'armv7-linux-androideabi',
   (OS.android, Architecture.x64) => 'x86_64-linux-android',
+  // У iOS одной архитектуры мало: arm64 бывает и у iPhone,
+  // и у симулятора на Mac с Apple Silicon.
+  (OS.iOS, Architecture.arm64) =>
+    code.iOS.targetSdk == IOSSdk.iPhoneSimulator
+        ? 'aarch64-apple-ios-sim'
+        : 'aarch64-apple-ios',
+  (OS.iOS, Architecture.x64) => 'x86_64-apple-ios', // симулятор на Intel Mac
   (OS.macOS, Architecture.arm64) => 'aarch64-apple-darwin',
   (OS.macOS, Architecture.x64) => 'x86_64-apple-darwin',
-  _ => throw UnsupportedError(
-    'rust_counter собирает Rust только для Android и macOS, а не для $os $arch',
+  (OS.windows, Architecture.x64) => 'x86_64-pc-windows-msvc',
+  (OS.windows, Architecture.arm64) => 'aarch64-pc-windows-msvc',
+  (OS.linux, Architecture.x64) => 'x86_64-unknown-linux-gnu',
+  (OS.linux, Architecture.arm64) => 'aarch64-unknown-linux-gnu',
+  (final os, final arch) => throw UnsupportedError(
+    'rust_counter не умеет собирать Rust для $os $arch',
   ),
 };
 
+/// Переменные окружения для cargo, которые зависят от платформы.
+Map<String, String> _cargoEnvironment(CodeConfig code, String rustTarget) =>
+    switch (code.targetOS) {
+      OS.android => _androidLinker(code, rustTarget),
+      // Минимальная версия iOS/macOS: та же, что у Flutter-приложения.
+      // Без неё линкер может предупреждать о разных версиях.
+      OS.iOS => {
+        'IPHONEOS_DEPLOYMENT_TARGET': _version(code.iOS.deploymentVersion),
+      },
+      OS.macOS => {
+        'MACOSX_DEPLOYMENT_TARGET': _version(code.macOS.deploymentVersion),
+      },
+      // Windows и Linux: cargo сам находит компилятор системы
+      // (MSVC на Windows, cc на Linux).
+      _ => {},
+    };
+
 /// На Android cargo не умеет сам собрать .so: ему нужен линкер из Android NDK.
 /// Flutter передаёт путь к clang из NDK, а мы говорим cargo использовать его.
-Map<String, String> _cargoEnvironment(CodeConfig code, String rustTarget) {
-  if (code.targetOS != OS.android) return {};
+Map<String, String> _androidLinker(CodeConfig code, String rustTarget) {
   final compiler = code.cCompiler?.compiler;
   if (compiler == null) {
     throw StateError('Flutter не передал компилятор из Android NDK');
@@ -98,3 +130,6 @@ Map<String, String> _cargoEnvironment(CodeConfig code, String rustTarget) {
   final key = rustTarget.toUpperCase().replaceAll('-', '_');
   return {'CARGO_TARGET_${key}_LINKER': linker};
 }
+
+/// 13.0 → "13.0": cargo и линкер ждут версию с точкой.
+String _version(AppleVersion version) => '${version.major}.${version.minor}';
