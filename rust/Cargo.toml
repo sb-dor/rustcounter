@@ -1,0 +1,12 @@
+[package]
+name = "native"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+# cdylib = динамическая библиотека с C-функциями:
+# libnative.so (Android), libnative.dylib (macOS).
+crate-type = ["cdylib"]
+
+[profile.release]
+strip = true
